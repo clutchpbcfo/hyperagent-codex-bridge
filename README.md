@@ -228,9 +228,210 @@ hacb audit 12
 
 A Codex tool loop consumes at least two Hyperagent requests. Raising `maxRequestsPerDay`, input limits, or reasoning effort is an explicit operator decision, not an automatic behavior.
 
+### Cost observability
+
+Every dispatched request records a local prompt-size estimate in the audit log: total chars, estimated tokens (`ceil(chars / 4)` — an approximation, not authoritative usage), and a section breakdown (relay instructions, conversation, tool results inside the conversation, client tool schemas). Retention limits and forwarded tool counts are recorded alongside.
+
+```bash
+hacb cost-report --last 20   # per-request table plus totals/averages
+hacb explain-prompt          # where the last relay prompt's characters went
+hacb audit --cost 20         # receipts with estimated token columns
+```
+
+Reports contain counts and section sizes only — never prompt text. To inspect bounded local excerpts of what was actually sent, set `"debugPromptExcerpts": true` in `~/.hyperagent-codex-bridge/config.json` before dispatching; excerpts are then written to the private state directory with mode `0600`, and `hacb explain-prompt --verbose` shows them for the matching request. Leave this off unless debugging; it stores fragments of your prompts locally.
+
 Budget state is reserved durably before provider dispatch, committed immediately before a `create_thread` attempt, and released only when the request is known not to have been dispatched. A disconnect after dispatch remains committed because the documented Hyperagent MCP surface cannot prove that the remote attempt stopped.
 
 These controls do not replace the Hyperagent agent-level budget. Configure each relay agent with low effort and a hard per-run USD cap before production use.
+
+### Smart tool shortlisting
+
+Every turn is classified locally (`final_answer_only`, `read_or_search`, `edit_code`, `run_command`, `debug_failure`, `unknown`) and only the tool categories that task type needs are forwarded to Hyperagent. Tool schemas are minimised to argument names, types, and required lists; descriptions are capped at 160 characters. Exact tool names are never invented or renamed, conversations that already used tools keep them, and unknown turns keep the full inventory.
+
+```json
+{
+  "enableSmartToolSelection": true,
+  "forwardFullToolSchemas": false,
+  "maxToolDescriptionChars": 160
+}
+```
+
+Set `"enableSmartToolSelection": false` (and optionally `"forwardFullToolSchemas": true`) to restore unconditional forwarding.
+
+Measured locally with a synthetic 32-tool Codex toolbox and the request "Run the test suite.":
+
+```text
+Before: 32 tools forwarded, 10,431 tool-schema chars
+After:   4 tools forwarded,  1,127 tool-schema chars
+```
+
+Risks: a mis-classified first turn can omit a specialised MCP tool for that turn; the relay then returns plain text naming the missing tool instead of executing it, and you can disable the feature or rephrase the request.
+
+
+### Relay prompt minimisation
+
+The bridge's per-request relay prompt is now short and mechanical; static behaviour lives in your Hyperagent relay agent's system prompt (see [`RELAY_AGENT_PROMPT.md`](RELAY_AGENT_PROMPT.md)). The bridge keeps only what survives imperfect agent setup: the forwarded tool list, the four JSON shapes, and the never-invent-names / one-JSON-object rules.
+
+Measured locally on a trivial one-turn request with one tool:
+
+```text
+Before: 1,978 prompt chars
+After:  1,370 prompt chars (-31%)
+```
+
+The saving applies to every sampling request of every tool loop. Recommended relay-agent setup is unchanged: use `RELAY_AGENT_PROMPT.md` as the system prompt, disable the agent's own Hyperagent tools, pin its model, and keep reasoning effort low.
+
+### Tool result reducer
+
+Tool outputs sent back to Hyperagent are compressed before they enter the conversation: ANSI codes and progress-bar noise are stripped, successful command output keeps its last 20 meaningful lines, failed runs keep the first error block (assertion diffs, file paths with line/column) plus the last 80 lines, and grep-style output is capped at 5 matches per file with an explicit remainder note. Reduced outputs carry a `[tool output reduced by Hyperagent Codex Bridge: N lines -> M]` marker. User prose and assistant turns are never reduced.
+
+```json
+{
+  "enableToolResultReducer": true,
+  "maxSuccessfulCommandLines": 20,
+  "maxFailedCommandLines": 80,
+  "maxSearchMatchesPerFile": 5
+}
+```
+
+Measured locally on a synthetic 184-line failing `npm test` log:
+
+```text
+Before: 6,339 chars (184 lines)
+After:    204 chars (6 lines) — error block and assertion diff retained
+```
+
+
+### Durable checkpoint memory
+
+Instead of re-sending long chat history every turn, the bridge injects a bounded local checkpoint (4,000 chars default) from `.hacb/` in your project directory before recent conversation turns. Missing files are ignored; path traversal in configured names is rejected; `"enableCheckpointMemory": false` disables it entirely. `.hacb/` is gitignored by default.
+
+Let Codex maintain these files through its normal file tools — no Hyperagent calls are spent summarising:
+
+```md
+# Codex State
+
+## Current goal
+
+## Files touched
+
+## Decisions made
+
+## Tests run
+
+## Known issues
+
+## Next exact step
+```
+
+Config:
+
+```json
+{
+  "enableCheckpointMemory": true,
+  "checkpointDir": ".hacb",
+  "checkpointFiles": ["CODEX_STATE.md", "TASK_PLAN.md", "TEST_LOG.md", "DECISIONS.md"],
+  "maxCheckpointChars": 4000
+}
+```
+
+The pattern: Codex updates checkpoint files locally, the bridge injects them compactly, and old chat turns can then be dropped without losing durable context.
+
+### Multi-tool-call support (experimental, off by default)
+
+When enabled, the relay may request up to `maxToolCallsPerResponse` independent client tool calls in one JSON response; the bridge converts them into multiple Responses `function_call` output items so Codex executes them in one turn instead of one full Hyperagent round-trip per call.
+
+```json
+{
+  "enableMultiToolCalls": true,
+  "maxToolCallsPerResponse": 3
+}
+```
+
+Fails safely: any unavailable tool name, or more than the maximum calls, degrades to a plain final answer naming the problem — never a partial execution. Disabled by default until proven stable across Codex builds.
+
+### Cheap/strong agent routing (off by default)
+
+Create multiple named Hyperagent agents (for example `cheap-coder`, `debugger`, `planner`, `strong-coder`) and route turns deterministically instead of paying strong-model prices for every step:
+
+```json
+{
+  "enableAgentRouting": true,
+  "agentRoutes": {
+    "tool_selection": "hyperagent/cheap-coder",
+    "final_answer": "hyperagent/cheap-coder",
+    "debug_failure": "debugger",
+    "large_refactor": "strong-coder",
+    "planning": "planner"
+  }
+}
+```
+
+Route targets accept anything `resolveAgent` accepts (agent ID, exact name, or slug). Detection is deterministic (`debug_failure` → `large_refactor` → `planning` → `tool_selection` → `final_answer`) from the last user message plus forwarded tools. Unknown targets fall back to the requested model with an `agent_route_fallback` log, and selected routes plus reasons appear in the audit receipt. Off by default — no hidden model substitution unless you enable it.
+
+### Per-task budgets
+
+Daily caps bound a whole day; runaway agent loops happen per task. Start an explicit task before a coding session and every dispatched request counts against it:
+
+```bash
+hacb task start fix-auth-bug
+hacb task status
+hacb task stop
+```
+
+When the cap is hit, the bridge fails closed — Codex sees `This local Hyperagent task budget is exhausted. Start a new task or raise maxRequestsPerTask.` and no further Hyperagent threads are created for that task. Task budgets are durable across restarts, separate from (and never bypass) the daily budget, and requests without an active task are unaffected.
+
+```json
+{
+  "maxRequestsPerTask": 8,
+  "maxPromptCharsPerTask": 180000,
+  "warnAtPromptCharsPerTask": 120000
+}
+```
+
+A warning is recorded in the audit log when cumulative prompt chars cross `warnAtPromptCharsPerTask`.
+
+### Request fingerprint cache
+
+Codex retries identical requests after local hiccups without an `Idempotency-Key`; each retry previously created another Hyperagent thread and burned credits. The optional fingerprint cache stores completed successful responses by `sha256(canonical JSON body)` in the private state directory and replays them locally (header `X-Response-Cache-Replayed: true`) until the TTL expires.
+
+```json
+{
+  "enableResponseCache": true,
+  "responseCacheTtlMs": 1800000,
+  "responseCacheMaxEntries": 128
+}
+```
+
+Off by default because it changes replay semantics for un-keyed requests. Only completed successes are cached — never errors, cancellations, or in-progress outcomes — and an explicit `Idempotency-Key` always wins over the cache.
+
+### Local preprocessor hook (off by default)
+
+An optional local command can inspect sanitised request metadata before anything reaches Hyperagent. It receives JSON on stdin (`requestId`, `model`, `toolCount`, `inputChars` — never prompt content) and may answer `{"action":"reject","reason":"..."}` to block no-op requests locally.
+
+```json
+{
+  "enableLocalPreprocessor": true,
+  "localPreprocessorCommand": "/usr/local/bin/hacb-guard",
+  "localPreprocessorTimeoutMs": 3000,
+  "localPreprocessorFailureMode": "fallback"
+}
+```
+
+The preprocessor can classify, estimate cost, or reject — it never writes code or replaces Hyperagent reasoning. Timeouts are enforced by killing the process; failures either fall back to allowing the request (`fallback`) or fail closed with HTTP 503 (`fail_closed`). Rejections return HTTP 400 with a generic message; reasons stay in local logs.
+
+## Testing end-to-end against OpenRouter
+
+Before wiring the bridge to a Hyperagent agent you can exercise the full local pipeline — Codex CLI → bridge → relay protocol → model — with any OpenRouter model:
+
+```json
+{
+  "upstream": "openrouter",
+  "openrouterModel": "openai/gpt-4o-mini"
+}
+```
+
+Export `OPENROUTER_API_KEY` (or set `openrouterApiKey` in the config file; the environment variable is preferred so the key never touches disk). The bridge exposes one synthetic agent (`hyperagent/openrouter`) backed by `openrouterModel`; point your profile's `model` at that slug, or map friendlier names through `aliases`. Everything else is unchanged: the same minimised relay prompt goes out, the model must answer with the same compact JSON actions, and cost metrics, tool shortlisting, reducer, checkpoints, task budgets, caching, and routing all apply exactly as they do against Hyperagent. Switch back by removing `upstream` (defaults to `"hyperagent"`). Requests fail closed with HTTP 503 (`upstream_not_configured`) when the key is missing.
 
 ## Security
 

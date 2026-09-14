@@ -3,8 +3,10 @@ import { createServer } from 'node:http';
 import {
   appendAudit,
   appendGatewayLog,
+  appendPromptExcerpt,
   claimIdempotency,
   commitDailyRequestBudget,
+  commitTaskToolLoop,
   deleteIdempotency,
   getDailyBudgetStatus,
   markDailyRequestBudgetDispatching,
@@ -12,17 +14,24 @@ import {
   reconcileIdempotency,
   releaseDailyRequestBudget,
   reserveDailyRequestBudget,
+  lookupResponseCache,
+  reserveTaskRequest,
+  storeResponseCache,
   updateIdempotency,
   VERSION
 } from './config.mjs';
 import { HyperagentClient } from './hyperagent.mjs';
+import { OpenRouterClient, openRouterSystemPromptChars } from './openrouter.mjs';
+import { loadCheckpoint } from './checkpoint.mjs';
+import { runLocalPreprocessor } from './preprocessor.mjs';
 import {
   buildAgentModels,
-  buildRelayPrompt,
+  buildRelayPromptWithMetrics,
   extractClientTools,
   modelInfo,
   nonStreamingResponse,
   parseRelayOutput,
+  pickAgentRoute,
   resolveAgent,
   responseIds,
   sseEvents
@@ -33,6 +42,7 @@ const PUBLIC_ERRORS = Object.freeze({
   ambiguous_agent_slug: 'The reachable agent catalog cannot be selected safely.',
   ambiguous_model_alias: 'The configured model aliases cannot be selected safely.',
   budget_exhausted: 'The local daily request budget is exhausted.',
+  task_budget_exhausted: 'This local Hyperagent task budget is exhausted. Start a new task or raise maxRequestsPerTask.',
   budget_lock_unavailable: 'The local daily request budget is temporarily unavailable.',
   budget_reservation_invalid: 'The local daily request reservation is unavailable.',
   client_disconnected: 'The client disconnected and local polling stopped.',
@@ -48,6 +58,10 @@ const PUBLIC_ERRORS = Object.freeze({
   invalid_model_alias: 'A configured model alias is invalid or unavailable.',
   invalid_request: 'The request is invalid.',
   model_required: 'The model field is required.',
+  preprocessor_failed: 'The local preprocessor failed closed.',
+  upstream_not_configured: 'The selected upstream is not configured. Set OPENROUTER_API_KEY or switch back to the Hyperagent upstream.',
+  upstream_error: 'The model upstream returned an error.',
+  preprocessor_rejected: 'The request was rejected by the local preprocessor.',
   prompt_too_large: 'The sanitized relay prompt is too large.',
   request_too_large: 'The request body is too large.',
   upstream_timeout: 'The upstream request timed out before a safe result was available.',
@@ -178,14 +192,37 @@ function etagFor(value) {
   return `"${createHash('sha256').update(JSON.stringify(value)).digest('base64url').slice(0, 24)}"`;
 }
 
+export function createUpstreamClient(config) {
+  if (config.upstream === 'openrouter') return new OpenRouterClient(config);
+  if (config.upstream === undefined || config.upstream === null || config.upstream === '' || config.upstream === 'hyperagent') {
+    return new HyperagentClient(config);
+  }
+  throw Object.assign(new Error(`Unsupported upstream "${config.upstream}". Use "hyperagent" or "openrouter".`), {
+    status: 400, code: 'upstream_not_configured'
+  });
+}
+
 export class BridgeServer {
-  constructor(config, { clientFactory, auditWriter, logWriter, budgetGuard, budgetManager, idempotencyManager } = {}) {
+  constructor(config, { clientFactory, auditWriter, logWriter, excerptWriter, checkpointLoader, cacheManager, preprocessor, budgetGuard, budgetManager, idempotencyManager } = {}) {
     this.config = config;
     this.server = null;
     this.agentCache = { at: 0, agents: [] };
-    this.clientFactory = clientFactory || (() => new HyperagentClient(this.config));
+    this.clientFactory = clientFactory || (() => createUpstreamClient(this.config));
     this.auditWriter = auditWriter || appendAudit;
     this.logWriter = logWriter || appendGatewayLog;
+    this.excerptWriter = config.debugPromptExcerpts
+      ? (excerptWriter || appendPromptExcerpt)
+      : null;
+    this.checkpointLoader = config.enableCheckpointMemory === false
+      ? null
+      : (checkpointLoader || loadCheckpoint);
+    this.cacheManager = config.enableResponseCache === true
+      ? (cacheManager || { lookup: lookupResponseCache, store: storeResponseCache })
+      : null;
+    this.preprocessor = preprocessor
+      || ((config.enableLocalPreprocessor === true && config.localPreprocessorCommand)
+        ? payload => runLocalPreprocessor(config, payload)
+        : null);
     this.budgetManager = budgetManager || (budgetGuard
       ? {
           reserve: async configValue => ({ id: null, ...await budgetGuard(configValue) }),
@@ -251,11 +288,12 @@ export class BridgeServer {
     }, { etag: tag, 'cache-control': 'private, max-age=60' });
   }
 
-  renderCompleted(response, result, { replayed = false, createdSent = false } = {}) {
+  renderCompleted(response, result, { replayed = false, cacheReplayed = false, createdSent = false } = {}) {
     const headers = {
       'x-hyperagent-thread-id': result.threadId,
       'x-usage-source': 'unavailable',
-      ...(replayed ? { 'x-idempotency-replayed': 'true' } : {})
+      ...(replayed ? { 'x-idempotency-replayed': 'true' } : {}),
+      ...(cacheReplayed ? { 'x-response-cache-replayed': 'true' } : {})
     };
     if (result.streaming) {
       if (!response.headersSent) {
@@ -287,8 +325,38 @@ export class BridgeServer {
   async handleResponses(request, response, serverRequestId) {
     const body = await readJson(request);
     if (!body.model) throw Object.assign(new Error('The model field is required.'), { status: 400, code: 'model_required' });
+    if (this.preprocessor) {
+      let decision;
+      try {
+        decision = await this.preprocessor({
+          requestId: serverRequestId,
+          model: body.model,
+          toolCount: Array.isArray(body.tools) ? body.tools.length : 0,
+          inputChars: JSON.stringify(body.input ?? '').length
+        });
+      } catch (error) {
+        throw Object.assign(error, { status: error.status || 503, code: error.code || 'preprocessor_failed' });
+      }
+      if (decision?.action === 'reject') {
+        await this.safeLog({ event: 'preprocessor_rejected', requestId: serverRequestId, reason: String(decision.reason || '').slice(0, 120) });
+        throw Object.assign(new Error('Rejected by the local preprocessor.'), { status: 400, code: 'preprocessor_rejected' });
+      }
+    }
     const keyHash = idempotencyKey(request);
     const fingerprint = requestFingerprint(body);
+    if (!keyHash && this.cacheManager) {
+      let cached = null;
+      try {
+        cached = await this.cacheManager.lookup(fingerprint, this.config);
+      } catch {
+        cached = null;
+      }
+      if (cached?.result) {
+        await this.safeLog({ event: 'response_cache_replayed', requestId: serverRequestId, originalRequestId: cached.result.requestId });
+        this.renderCompleted(response, cached.result, { cacheReplayed: true });
+        return;
+      }
+    }
     const abort = new AbortController();
     const cancel = () => {
       if (!abort.signal.aborted) abort.abort(abortError());
@@ -346,23 +414,88 @@ export class BridgeServer {
     }
     let tools;
     let prompt;
-    const auditModel = body.model === agent.id ? privateRef(agent.id, 'agent') : body.model;
+    let routeInfo = null;
+    let breakdown;
+    let excerpts;
     try {
       tools = extractClientTools(body, this.config);
-      prompt = buildRelayPrompt(body, agent, this.config, tools);
     } catch (error) {
       if (idempotencyClaimed) await this.idempotencyManager.delete(keyHash, serverRequestId);
       throw error;
     }
-    if (prompt.length > Math.max(10000, Number(this.config.maxPromptChars || 70000))) {
+    if (this.config.enableAgentRouting === true && this.config.agentRoutes && typeof this.config.agentRoutes === 'object') {
+      const requestedRoute = pickAgentRoute(body, tools, this.config);
+      const routeTarget = this.config.agentRoutes[requestedRoute.route];
+      if (routeTarget && routeTarget !== body.model) {
+        try {
+          const routedAgent = resolveAgent(routeTarget, agents, this.config);
+          if (routedAgent.id !== agent.id) {
+            agent = routedAgent;
+            routeInfo = { ...requestedRoute, routeTarget: String(routeTarget) };
+          }
+        } catch {
+          await this.safeLog({ event: 'agent_route_fallback', requestId: serverRequestId, route: requestedRoute.route, routeTarget: String(routeTarget).slice(0, 80) });
+        }
+      }
+    }
+    const auditModel = body.model === agent.id ? privateRef(agent.id, 'agent') : body.model;
+    try {
+      const checkpoint = this.checkpointLoader ? await this.checkpointLoader(this.config) : null;
+      ({ prompt, breakdown, excerpts } = buildRelayPromptWithMetrics(body, agent, this.config, tools, checkpoint?.text || null));
+      if (this.config.upstream === 'openrouter' && breakdown) {
+        const overhead = openRouterSystemPromptChars();
+        breakdown.totalChars += overhead;
+        breakdown.estimatedTokens = Math.ceil(breakdown.totalChars / 4);
+        breakdown.sections = {
+          ...breakdown.sections,
+          openRouterSystemChars: overhead
+        };
+      }
+    } catch (error) {
       if (idempotencyClaimed) await this.idempotencyManager.delete(keyHash, serverRequestId);
-      throw Object.assign(new Error(`Sanitized relay prompt is still too large (${prompt.length} chars). Start a new Codex chat or reduce attached context.`), { status: 413, code: 'prompt_too_large' });
+      throw error;
+    }
+    const upstreamOverheadChars = this.config.upstream === 'openrouter' ? openRouterSystemPromptChars() : 0;
+    const measuredPromptChars = prompt.length + upstreamOverheadChars;
+    if (measuredPromptChars > Math.max(10000, Number(this.config.maxPromptChars || 70000))) {
+      if (idempotencyClaimed) await this.idempotencyManager.delete(keyHash, serverRequestId);
+      throw Object.assign(new Error(`Sanitized relay prompt is still too large (${measuredPromptChars} chars including upstream overhead). Start a new Codex chat or reduce attached context.`), { status: 413, code: 'prompt_too_large' });
+    }
+    const costMetrics = {
+      estimatedPromptTokens: breakdown.estimatedTokens,
+      usageSource: breakdown.usageSource,
+      relayInstructionChars: breakdown.sections.relayInstructionChars,
+      conversationChars: breakdown.sections.conversationChars,
+      toolResultChars: breakdown.sections.toolResultChars,
+      toolSchemaChars: breakdown.sections.toolSchemaChars,
+      payloadChars: breakdown.sections.payloadChars,
+      retainedTurns: breakdown.retainedTurns,
+      maxInputChars: breakdown.limits.maxInputChars,
+      maxTurnChars: breakdown.limits.maxTurnChars,
+      maxConversationTurns: breakdown.limits.maxConversationTurns,
+      maxForwardedTools: breakdown.limits.maxForwardedTools
+    };
+    if (this.excerptWriter && excerpts) {
+      await this.excerptWriter({
+        requestId: serverRequestId,
+        estimatedTokens: breakdown.estimatedTokens,
+        totalChars: breakdown.totalChars,
+        ...excerpts
+      }).catch(() => {});
     }
     const ids = responseIds();
     const streaming = body.stream !== false;
     try {
       if (abort.signal.aborted) throw abort.signal.reason;
       reservation = await this.budgetManager.reserve(this.config, { requestId: serverRequestId });
+      let taskReservation = null;
+      try {
+        taskReservation = await reserveTaskRequest({ promptChars: prompt.length });
+      } catch (taskError) {
+        if (idempotencyClaimed) await this.idempotencyManager.delete(keyHash, serverRequestId).catch(() => {});
+        await this.budgetManager.release(reservation, this.config, { reason: 'task_budget_exhausted', provenPreDispatch: true }).catch(() => {});
+        throw Object.assign(taskError, { status: 429, code: 'task_budget_exhausted' });
+      }
       await this.safeAudit({
         event: 'request_reserved',
         requestId: serverRequestId,
@@ -371,10 +504,27 @@ export class BridgeServer {
         streaming,
         promptChars: prompt.length,
         toolCount: tools.length,
-        dailyUsed: reservation.used,
-        dailyLimit: reservation.limit,
+        ...costMetrics,
+        ...(routeInfo ? { route: routeInfo.route, routeReason: routeInfo.reason, routeTarget: routeInfo.routeTarget } : {}),
+        dailyUsed: reservation.used ?? null,
+        dailyLimit: reservation.limit ?? null,
+        ...(taskReservation && !taskReservation.skipped
+          ? {
+              taskName: taskReservation.name,
+              taskRequests: `${taskReservation.requestCount}/${taskReservation.requestLimit}`,
+              taskPromptChars: `${taskReservation.promptChars}/${taskReservation.promptCharLimit}`
+            }
+          : {}),
         reservationRef: privateRef(reservation.id, 'reservation')
       });
+      if (taskReservation?.warned) {
+        await this.safeAudit({
+          event: 'task_budget_warning',
+          requestId: serverRequestId,
+          taskName: taskReservation.name,
+          taskPromptChars: `${taskReservation.promptChars}/${taskReservation.promptCharLimit}`
+        }).catch(() => {});
+      }
       if (abort.signal.aborted) throw abort.signal.reason;
       client = this.clientFactory();
       if (abort.signal.aborted) throw abort.signal.reason;
@@ -424,8 +574,11 @@ export class BridgeServer {
       }
 
       const result = await client.waitForThread(threadId, { signal: abort.signal });
-      const output = parseRelayOutput(result.text, tools);
+      const output = parseRelayOutput(result.text, tools, this.config);
       const completed = { output, ids, model: body.model, threadId, requestId: serverRequestId, streaming };
+      if (output.type === 'function_call') {
+        await commitTaskToolLoop(this.config).catch(() => {});
+      }
       await this.safeAudit({
         event: 'completed',
         requestId: serverRequestId,
@@ -433,6 +586,8 @@ export class BridgeServer {
         agentRef: privateRef(agent.id, 'agent'),
         threadRef: privateRef(threadId, 'thread'),
         outputType: output.type,
+        promptChars: prompt.length,
+        ...costMetrics,
         dailyCommitted: budget.committed,
         dailyLimit: budget.limit,
         usageSource: 'unavailable'
@@ -442,6 +597,9 @@ export class BridgeServer {
           state: 'completed',
           result: completed
         }, this.config);
+      }
+      if (!keyHash && this.cacheManager) {
+        await this.cacheManager.store(fingerprint, completed, this.config).catch(() => {});
       }
       this.renderCompleted(response, completed, { createdSent: streaming });
     } catch (error) {

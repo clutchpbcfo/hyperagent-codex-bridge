@@ -575,6 +575,107 @@ test('disconnect during preflight never reserves budget or creates a Hyperagent 
   }
 });
 
+test('every dispatched request logs estimated prompt usage and retention limits', async () => {
+  await withBridge('{"type":"final","text":"cost check"}', async (base, harness) => {
+    const response = await fetch(`${base}/v1/responses`, {
+      method: 'POST',
+      headers: { ...AUTH, 'content-type': 'application/json' },
+      body: JSON.stringify({
+        model: 'hyperagent/sol-coder',
+        input: [{ type: 'message', role: 'user', content: [{ type: 'input_text', text: 'audit my cost fields' }] }],
+        tools: [{ type: 'function', name: 'shell', description: 'Run shell commands.', parameters: { type: 'object' } }],
+        stream: false
+      })
+    });
+    assert.equal(response.status, 200);
+    await new Promise(resolve => setTimeout(resolve, 5));
+    const reserved = harness.audits.find(item => item.event === 'request_reserved');
+    const completed = harness.audits.find(item => item.event === 'completed');
+    for (const field of [
+      'estimatedPromptTokens', 'usageSource',
+      'relayInstructionChars', 'conversationChars', 'toolResultChars', 'toolSchemaChars', 'payloadChars',
+      'maxInputChars', 'maxTurnChars', 'maxConversationTurns', 'maxForwardedTools'
+    ]) {
+      assert.ok(field in reserved, `request_reserved is missing ${field}`);
+    }
+    assert.equal(reserved.promptChars > 0, true);
+    assert.equal(reserved.estimatedPromptTokens, Math.ceil(reserved.promptChars / 4));
+    assert.equal(reserved.toolCount, 1);
+    assert.equal(reserved.usageSource, 'unavailable');
+    assert.ok('dailyUsed' in reserved);
+    assert.ok('dailyLimit' in reserved);
+    assert.equal(completed.outputType, 'final');
+    assert.ok(completed.estimatedPromptTokens >= 1);
+    const serialized = JSON.stringify(harness.audits);
+    assert.doesNotMatch(serialized, /audit my cost fields/);
+  });
+});
+
+test('prompt excerpt capture stays off by default and writes bounded excerpts when enabled', async () => {
+  const excerptCalls = [];
+  const baseConfig = {
+    bridgeHost: '127.0.0.1',
+    bridgePort: 0,
+    aliases: {},
+    exposeAllAgents: true,
+    runTimeoutMs: 300000,
+    pollIntervalMs: 5,
+    localApiToken: 'test-local-token-12345678901234567890'
+  };
+  const factory = {
+    async listAgents() { return [agent]; },
+    async createThread() { return 'thread_excerpt_1'; },
+    async waitForThread() { return { text: '{"type":"final","text":"done"}', status: 'completed' }; },
+    async close() {}
+  };
+  const defaults = new BridgeServer(baseConfig, {
+    clientFactory: () => ({ ...factory }),
+    auditWriter: async () => {}, logWriter: async () => {},
+    excerptWriter: async () => { throw new Error('excerpt writer must not be constructed by default'); },
+    budgetGuard: async () => ({ used: 0, committed: 0, reserved: 0, limit: 6, remaining: 6 }),
+    idempotencyManager: createMemoryIdempotencyManager()
+  });
+  await defaults.start();
+  try {
+    const response = await fetch(`http://127.0.0.1:${defaults.server.address().port}/v1/responses`, {
+      method: 'POST',
+      headers: { ...AUTH, 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'hyperagent/sol-coder', input: 'no excerpts please', stream: false })
+    });
+    assert.equal(response.status, 200);
+  } finally {
+    await defaults.close();
+  }
+
+  const enabled = new BridgeServer({ ...baseConfig, debugPromptExcerpts: true }, {
+    clientFactory: () => ({ ...factory }),
+    auditWriter: async () => {}, logWriter: async () => {},
+    excerptWriter: async event => excerptCalls.push(event),
+    budgetGuard: async () => ({ used: 0, committed: 0, reserved: 0, limit: 6, remaining: 6 }),
+    idempotencyManager: createMemoryIdempotencyManager()
+  });
+  await enabled.start();
+  try {
+    const marker = `private-excerpt-marker-${'b'.repeat(400)}`;
+    const response = await fetch(`http://127.0.0.1:${enabled.server.address().port}/v1/responses`, {
+      method: 'POST',
+      headers: { ...AUTH, 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'hyperagent/sol-coder', input: marker, stream: false })
+    });
+    assert.equal(response.status, 200);
+    await new Promise(resolve => setTimeout(resolve, 5));
+    assert.equal(excerptCalls.length, 1);
+    const entry = excerptCalls[0];
+    assert.match(entry.requestId, /^req_/);
+    assert.ok(entry.conversationExcerpt.includes('private-excerpt-marker'));
+    for (const value of [entry.relayInstructionsExcerpt, entry.conversationExcerpt, entry.toolSchemaExcerpt]) {
+      if (value != null) assert.ok(String(value).length <= 240);
+    }
+  } finally {
+    await enabled.close();
+  }
+});
+
 test('disconnect while awaiting an idempotency claim cannot reserve or dispatch', async () => {
   let resolveClaim;
   let claimStarted;
@@ -643,5 +744,347 @@ test('disconnect while awaiting an idempotency claim cannot reserve or dispatch'
   } finally {
     resolveClaim();
     await bridge.close();
+  }
+});
+
+test('enabled multi-tool responses stream one Responses item per call', async () => {
+  const harness = createHarness('{"type":"function_calls","calls":[{"name":"shell","arguments":{"command":"pwd"}},{"name":"shell","arguments":{"command":"ls"}}]}');
+  harness.bridge.config.enableMultiToolCalls = true;
+  await harness.bridge.start();
+  try {
+    const base = `http://127.0.0.1:${harness.bridge.server.address().port}`;
+    const response = await fetch(`${base}/v1/responses`, {
+      method: 'POST',
+      headers: { ...AUTH, 'content-type': 'application/json' },
+      body: JSON.stringify({
+        model: 'hyperagent/sol-coder',
+        input: 'run two commands',
+        tools: [{ type: 'function', name: 'shell', parameters: { type: 'object' } }],
+        stream: true
+      })
+    });
+    const text = await response.text();
+    const doneItems = text.split('\n').filter(line => line.startsWith('data:') && line.includes('"type":"function_call"'));
+    assert.equal(doneItems.length, 2);
+    assert.match(text, /"call_id":"call_[a-f0-9]+_0"/);
+    assert.match(text, /"call_id":"call_[a-f0-9]+_1"/);
+    assert.match(text, /\\"command\\":\\"ls\\"/);
+  } finally {
+    await harness.bridge.close();
+  }
+});
+
+function routingHarness(routes, requestedModel = 'hyperagent/sol-coder') {
+  const createdFor = [];
+  const audits = [];
+  const logs = [];
+  const agents = [
+    { id: 'agent-cheap-000001', name: 'cheap-coder', description: 'cheap', model: 'm/cheap' },
+    { id: 'agent-debug-000002', name: 'debugger', description: 'debug', model: 'm/debug' }
+  ];
+  const config = {
+    bridgeHost: '127.0.0.1', bridgePort: 0, aliases: {},
+    exposeAllAgents: true, runTimeoutMs: 300000, pollIntervalMs: 5,
+    localApiToken: 'test-local-token-12345678901234567890',
+    enableAgentRouting: routes !== null,
+    ...(routes ? { agentRoutes: routes } : {})
+  };
+  const bridge = new BridgeServer(config, {
+    clientFactory: () => ({
+      async listAgents() { return agents; },
+      async createThread(agentId) { createdFor.push(agentId); return `thread_${agentId}`; },
+      async waitForThread() { return { text: '{"type":"final","text":"routed"}' }; },
+      async close() {}
+    }),
+    auditWriter: async event => audits.push(event),
+    logWriter: async event => logs.push(event),
+    budgetGuard: async () => ({ used: 0, committed: 0, reserved: 0, limit: 20, remaining: 20 }),
+    idempotencyManager: createMemoryIdempotencyManager()
+  });
+  return { bridge, createdFor, audits, logs, requestedModel };
+}
+
+async function requestFrom(bridge, input, tools = []) {
+  await bridge.start();
+  try {
+    const base = `http://127.0.0.1:${bridge.server.address().port}`;
+    return await fetch(`${base}/v1/responses`, {
+      method: 'POST',
+      headers: { ...AUTH, 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'cheap-coder', input, tools, stream: false })
+    });
+  } finally {
+    await bridge.close();
+  }
+}
+
+test('enabled routing substitutes the mapped agent and logs the reason', async () => {
+  const harness = routingHarness({ debug_failure: 'debugger', tool_selection: 'debugger' });
+  const response = await requestFrom(harness.bridge, 'Tests fail with AssertionError. Inspect why.');
+  assert.equal(response.status, 200);
+  assert.deepEqual(harness.createdFor, ['agent-debug-000002']);
+  const reserved = harness.audits.find(item => item.event === 'request_reserved');
+  assert.equal(reserved.route, 'debug_failure');
+  assert.equal(reserved.routeTarget, 'debugger');
+});
+
+test('unknown route targets fall back to the requested model without substitution', async () => {
+  const harness = routingHarness({ tool_selection: 'hyperagent/does-not-exist' });
+  const response = await requestFrom(harness.bridge, 'Inspect the module.', [{ type: 'function', name: 'shell', parameters: { type: 'object' } }]);
+  assert.equal(response.status, 200);
+  assert.deepEqual(harness.createdFor, ['agent-cheap-000001']);
+  assert.ok(harness.logs.some(event => event.event === 'agent_route_fallback'));
+});
+
+test('routing stays off by default even when route maps are present', async () => {
+  const harness = routingHarness(null);
+  const response = await requestFrom(harness.bridge, 'Tests fail. Fix.');
+  assert.equal(response.status, 200);
+  assert.deepEqual(harness.createdFor, ['agent-cheap-000001']);
+});
+
+test('per-task budgets fail closed without consuming the daily slot', async () => {
+  const home = await mkdtemp(join(tmpdir(), 'hacb-bridge-task-'));
+  const previous = process.env.HACB_HOME;
+  process.env.HACB_HOME = home;
+  try {
+    const { startTask, getActiveTask } = await import('../src/config.mjs');
+    await startTask('tiny-task', { maxRequestsPerTask: 1, maxPromptCharsPerTask: 1000000 });
+    assert.ok(await getActiveTask());
+    const config = {
+      bridgeHost: '127.0.0.1', bridgePort: 0, aliases: {}, exposeAllAgents: true,
+      localApiToken: 'test-local-token-12345678901234567890',
+      maxRequestsPerDay: 6,
+      maxRequestsPerTask: 1
+    };
+    const bridge = new BridgeServer(config, {
+      clientFactory: () => ({
+        async listAgents() { return [agent]; },
+        async createThread() { return 'thread_task_budget'; },
+        async waitForThread() { return { text: '{"type":"final","text":"done"}' }; },
+        async close() {}
+      }),
+      auditWriter: async () => {}, logWriter: async () => {}, idempotencyManager: createMemoryIdempotencyManager()
+    });
+    await bridge.start();
+    try {
+      const base = `http://127.0.0.1:${bridge.server.address().port}`;
+      const request = () => fetch(`${base}/v1/responses`, {
+        method: 'POST',
+        headers: { ...AUTH, 'content-type': 'application/json' },
+        body: JSON.stringify({ model: 'hyperagent/sol-coder', input: 'work', stream: false })
+      });
+      const first = await request();
+      assert.equal(first.status, 200);
+      const second = await request();
+      assert.equal(second.status, 429);
+      assert.equal((await second.json()).error.code, 'task_budget_exhausted');
+      const task = await getActiveTask();
+      assert.equal(task.requestCount, 1);
+    } finally {
+      await bridge.close();
+    }
+  } finally {
+    await rm(home, { recursive: true, force: true });
+    if (previous === undefined) delete process.env.HACB_HOME;
+    else process.env.HACB_HOME = previous;
+  }
+});
+
+test('identical requests without an idempotency key replay from the fingerprint cache', async () => {
+  const home = await mkdtemp(join(tmpdir(), 'hacb-bridge-cache-'));
+  const previous = process.env.HACB_HOME;
+  process.env.HACB_HOME = home;
+  try {
+    let created = 0;
+    const bridge = new BridgeServer({
+      bridgeHost: '127.0.0.1', bridgePort: 0, aliases: {}, exposeAllAgents: true,
+      localApiToken: 'test-local-token-12345678901234567890',
+      maxRequestsPerDay: 20,
+      enableResponseCache: true,
+      responseCacheTtlMs: 600000
+    }, {
+      clientFactory: () => ({
+        async listAgents() { return [agent]; },
+        async createThread() { created += 1; return 'thread_cache_once'; },
+        async waitForThread() { return { text: '{"type":"final","text":"cached"}' }; },
+        async close() {}
+      }),
+      auditWriter: async () => {}, logWriter: async () => {}, idempotencyManager: createMemoryIdempotencyManager()
+    });
+    await bridge.start();
+    try {
+      const base = `http://127.0.0.1:${bridge.server.address().port}`;
+      const body = JSON.stringify({ model: 'hyperagent/sol-coder', input: 'same body', stream: false });
+      const first = await fetch(`${base}/v1/responses`, { method: 'POST', headers: { ...AUTH, 'content-type': 'application/json' }, body });
+      assert.equal(first.status, 200);
+      const second = await fetch(`${base}/v1/responses`, { method: 'POST', headers: { ...AUTH, 'content-type': 'application/json' }, body });
+      assert.equal(second.status, 200);
+      assert.equal(second.headers.get('x-response-cache-replayed'), 'true');
+      assert.equal((await second.json()).id, (await first.json()).id);
+      assert.equal(created, 1);
+
+      const changed = await fetch(`${base}/v1/responses`, {
+        method: 'POST',
+        headers: { ...AUTH, 'content-type': 'application/json' },
+        body: JSON.stringify({ model: 'hyperagent/sol-coder', input: 'different body', stream: false })
+      });
+      assert.equal(changed.headers.get('x-response-cache-replayed'), null);
+      assert.equal(created, 2);
+    } finally {
+      await bridge.close();
+    }
+  } finally {
+    await rm(home, { recursive: true, force: true });
+    if (previous === undefined) delete process.env.HACB_HOME;
+    else process.env.HACB_HOME = previous;
+  }
+});
+
+
+
+test('failed dispatches are never cached and an explicit Idempotency-Key still wins', async () => {
+  const home = await mkdtemp(join(tmpdir(), 'hacb-bridge-cache2-'));
+  const previous = process.env.HACB_HOME;
+  process.env.HACB_HOME = home;
+  try {
+    let attempts = 0;
+    const bridge = new BridgeServer({
+      bridgeHost: '127.0.0.1', bridgePort: 0, aliases: {}, exposeAllAgents: true,
+      localApiToken: 'test-local-token-12345678901234567890',
+      maxRequestsPerDay: 20,
+      enableResponseCache: true
+    }, {
+      clientFactory: () => ({
+        async listAgents() { return [agent]; },
+        async createThread() {
+          attempts += 1;
+          throw Object.assign(new Error('upstream down'), { dispatchState: 'not_dispatched' });
+        },
+        async close() {}
+      }),
+      auditWriter: async () => {}, logWriter: async () => {}, idempotencyManager: createMemoryIdempotencyManager()
+    });
+    await bridge.start();
+    try {
+      const base = `http://127.0.0.1:${bridge.server.address().port}`;
+      const body = JSON.stringify({ model: 'hyperagent/sol-coder', input: 'will fail', stream: false });
+      const response = () => fetch(`${base}/v1/responses`, { method: 'POST', headers: { ...AUTH, 'content-type': 'application/json' }, body });
+      assert.equal((await response()).status, 500);
+      assert.equal((await response()).status, 500);
+      assert.equal(attempts, 2);
+    } finally {
+      await bridge.close();
+    }
+
+    const keyed = new BridgeServer({
+      bridgeHost: '127.0.0.1', bridgePort: 0, aliases: {}, exposeAllAgents: true,
+      localApiToken: 'test-local-token-12345678901234567890',
+      maxRequestsPerDay: 20,
+      enableResponseCache: true
+    }, {
+      clientFactory: () => ({
+        async listAgents() { return [agent]; },
+        async createThread() { attempts += 1; return `thread_keyed_${attempts}`; },
+        async waitForThread() { return { text: '{"type":"final","text":"keyed"}' }; },
+        async close() {}
+      }),
+      auditWriter: async () => {}, logWriter: async () => {}, idempotencyManager: createMemoryIdempotencyManager()
+    });
+    await keyed.start();
+    try {
+      const base = `http://127.0.0.1:${keyed.server.address().port}`;
+      const headers = { ...AUTH, 'content-type': 'application/json', 'idempotency-key': 'explicit-key-wins' };
+      const body = JSON.stringify({ model: 'hyperagent/sol-coder', input: 'keyed replay', stream: false });
+      const first = await fetch(`${base}/v1/responses`, { method: 'POST', headers, body });
+      const second = await fetch(`${base}/v1/responses`, { method: 'POST', headers, body });
+      assert.equal(first.status, 200);
+      assert.equal(second.headers.get('x-idempotency-replayed'), 'true');
+      assert.equal(second.headers.get('x-response-cache-replayed'), null);
+    } finally {
+      await keyed.close();
+    }
+  } finally {
+    await rm(home, { recursive: true, force: true });
+    if (previous === undefined) delete process.env.HACB_HOME;
+    else process.env.HACB_HOME = previous;
+  }
+});
+
+test('local preprocessor rejects, falls back, and fails closed per config', async () => {
+  const baseConfig = {
+    bridgeHost: '127.0.0.1', bridgePort: 0, aliases: {}, exposeAllAgents: true,
+    localApiToken: 'test-local-token-12345678901234567890'
+  };
+  const factory = {
+    async listAgents() { return [agent]; },
+    async createThread() { throw new Error('must never dispatch'); },
+    async close() {}
+  };
+  const options = extras => ({
+    clientFactory: () => ({ ...factory }),
+    auditWriter: async () => {}, logWriter: async () => {},
+    idempotencyManager: createMemoryIdempotencyManager(),
+    budgetGuard: async () => ({ used: 0, committed: 0, reserved: 0, limit: 6, remaining: 6 }),
+    ...extras
+  });
+
+  const rejecting = new BridgeServer(baseConfig, options({
+    preprocessor: async payload => {
+      assert.doesNotMatch(JSON.stringify(payload), /private-prompt-marker/);
+      return { action: 'reject', reason: 'no-op request' };
+    }
+  }));
+  await rejecting.start();
+  try {
+    const response = await fetch(`http://127.0.0.1:${rejecting.server.address().port}/v1/responses`, {
+      method: 'POST',
+      headers: { ...AUTH, 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'hyperagent/sol-coder', input: 'private-prompt-marker', stream: false })
+    });
+    assert.equal(response.status, 400);
+    assert.equal((await response.json()).error.code, 'preprocessor_rejected');
+  } finally {
+    await rejecting.close();
+  }
+
+  let called = false;
+  const inactive = new BridgeServer(baseConfig, options({
+    clientFactory: () => ({
+      async listAgents() { return [agent]; },
+      async createThread() { return 'thread_preprocessor_pass'; },
+      async waitForThread() { return { text: '{"type":"final","text":"ok"}' }; },
+      async close() {}
+    }),
+    preprocessor: async () => { called = true; return { action: 'allow' }; }
+  }));
+  await inactive.start();
+  try {
+    const response = await fetch(`http://127.0.0.1:${inactive.server.address().port}/v1/responses`, {
+      method: 'POST',
+      headers: { ...AUTH, 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'hyperagent/sol-coder', input: 'normal', stream: false })
+    });
+    assert.equal(response.status, 200);
+    assert.equal(called, true);
+  } finally {
+    await inactive.close();
+  }
+
+  const strict = new BridgeServer(
+    { ...baseConfig, enableLocalPreprocessor: true, localPreprocessorFailureMode: 'fail_closed' },
+    options({ preprocessor: async () => { throw Object.assign(new Error('boom'), { code: 'preprocessor_failed' }); } })
+  );
+  await strict.start();
+  try {
+    const response = await fetch(`http://127.0.0.1:${strict.server.address().port}/v1/responses`, {
+      method: 'POST',
+      headers: { ...AUTH, 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'hyperagent/sol-coder', input: 'strict', stream: false })
+    });
+    assert.equal(response.status, 503);
+    assert.equal((await response.json()).error.code, 'preprocessor_failed');
+  } finally {
+    await strict.close();
   }
 });

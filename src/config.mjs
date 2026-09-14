@@ -4,9 +4,10 @@ import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 
 export const APP_NAME = 'hyperagent-codex-bridge';
-export const VERSION = '0.4.2';
+export const VERSION = '0.5.4';
 export const CONFIG_SCHEMA_VERSION = 2;
 export const SAFE_MAX_REQUESTS_PER_DAY = 6;
+export const HARD_MAX_REQUESTS_PER_DAY = 10000;
 export const DEFAULT_MCP_URL = 'https://hyperagent.com/api/mcp';
 export const DEFAULT_ISSUER = 'https://hyperagent.com';
 export const DEFAULT_BRIDGE_PORT = 47831;
@@ -54,6 +55,10 @@ export function gatewayLogPath() {
   return join(stateDir(), 'gateway.jsonl');
 }
 
+export function promptExcerptsPath() {
+  return join(stateDir(), 'prompt-excerpts.jsonl');
+}
+
 function usageLockPath() {
   return join(stateDir(), 'usage.lock');
 }
@@ -64,6 +69,22 @@ export function idempotencyPath() {
 
 function idempotencyLockPath() {
   return join(stateDir(), 'idempotency.lock');
+}
+
+export function taskPath() {
+  return join(stateDir(), 'tasks.json');
+}
+
+function taskLockPath() {
+  return join(stateDir(), 'task.lock');
+}
+
+export function responseCachePath() {
+  return join(stateDir(), 'response-cache.json');
+}
+
+function responseCacheLockPath() {
+  return join(stateDir(), 'response-cache.lock');
 }
 
 export const DEFAULT_CONFIG = Object.freeze({
@@ -97,9 +118,43 @@ export const DEFAULT_CONFIG = Object.freeze({
   maxInputChars: 24000,
   maxTurnChars: 6000,
   maxConversationTurns: 8,
-  maxForwardedTools: 32,
+  maxForwardedTools: 10,
   maxPromptChars: 70000,
-  blockMultiAgentTools: true
+  blockMultiAgentTools: true,
+debugPromptExcerpts: false,
+  enableSmartToolSelection: true,
+  forwardFullToolSchemas: false,
+  maxToolDescriptionChars: 120,
+  enableToolResultReducer: true,
+  maxSuccessfulCommandLines: 20,
+  maxFailedCommandLines: 80,
+  maxSearchMatchesPerFile: 5,
+  enableCheckpointMemory: true,
+  checkpointDir: '.hacb',
+  checkpointFiles: [
+    'CODEX_STATE.md',
+    'TASK_PLAN.md',
+    'TEST_LOG.md',
+    'DECISIONS.md'
+  ],
+  maxCheckpointChars: 4000,
+  enableMultiToolCalls: false,
+  maxToolCallsPerResponse: 3,
+  enableAgentRouting: false,
+  agentRoutes: {},
+  maxRequestsPerTask: 8,
+  maxPromptCharsPerTask: 180000,
+  warnAtPromptCharsPerTask: 120000,
+  enableResponseCache: false,
+  responseCacheTtlMs: 30 * 60 * 1000,
+  responseCacheMaxEntries: 128,
+  enableLocalPreprocessor: false,
+  localPreprocessorCommand: null,
+  localPreprocessorTimeoutMs: 3000,
+  localPreprocessorFailureMode: 'fallback',
+  upstream: 'hyperagent',
+  openrouterBaseUrl: 'https://openrouter.ai/api/v1',
+  openrouterModel: 'openai/gpt-4o-mini'
 });
 
 export async function ensureStateDir() {
@@ -200,6 +255,14 @@ export async function appendGatewayLog(event) {
   await chmod(path, 0o600).catch(() => {});
 }
 
+export async function appendPromptExcerpt(event) {
+  await ensureStateDir();
+  const path = promptExcerptsPath();
+  const entry = { at: new Date().toISOString(), ...event };
+  await appendFile(path, `${JSON.stringify(entry)}\n`, { mode: 0o600 });
+  await chmod(path, 0o600).catch(() => {});
+}
+
 function utcDay() {
   return new Date().toISOString().slice(0, 10);
 }
@@ -210,7 +273,7 @@ let idempotencyQueue = Promise.resolve();
 function dailyLimit(config) {
   const value = config?.maxRequestsPerDay;
   if (!Number.isSafeInteger(value) || value < 1) return SAFE_MAX_REQUESTS_PER_DAY;
-  return Math.min(value, 100);
+  return Math.min(value, HARD_MAX_REQUESTS_PER_DAY);
 }
 
 async function withFileLock(path, label, callback) {
@@ -561,4 +624,173 @@ export function reconcileIdempotency(config) {
   }));
   idempotencyQueue = run.catch(() => {});
   return run;
+}
+
+let taskQueue = Promise.resolve();
+
+function withTaskLock(callback) {
+  return withFileLock(taskLockPath(), 'task', callback);
+}
+
+function normalizeTasks(current) {
+  return {
+    version: 1,
+    active: current?.active && typeof current.active === 'object' ? current.active : null,
+    history: Array.isArray(current?.history) ? current.history.slice(-100) : []
+  };
+}
+
+function taskLimits(overrides = {}, config = {}) {
+  const limit = (value, fallback, minimum) => Math.max(minimum, Number.isSafeInteger(value) ? value : Math.max(minimum, Number(config[fallback]) || DEFAULT_CONFIG[fallback]));
+  return {
+    maxRequestsPerTask: limit(overrides.maxRequestsPerTask, 'maxRequestsPerTask', 1),
+    maxPromptCharsPerTask: limit(overrides.maxPromptCharsPerTask, 'maxPromptCharsPerTask', 1000),
+    warnAtPromptCharsPerTask: limit(overrides.warnAtPromptCharsPerTask, 'warnAtPromptCharsPerTask', 0)
+  };
+}
+
+export function startTask(name, overrides = {}) {
+  const cleanName = String(name || '').trim().slice(0, 80);
+  if (!cleanName) throw new Error('Usage: hacb task start <name>');
+  const limits = taskLimits(overrides);
+  const run = taskQueue.then(() => withTaskLock(async () => {
+    const current = normalizeTasks(await readJson(taskPath(), { version: 1, active: null, history: [] }));
+    if (current.active) await stopTask();
+    const task = {
+      name: cleanName,
+      startedAt: new Date().toISOString(),
+      requestCount: 0,
+      promptChars: 0,
+      toolLoops: 0,
+      limits
+    };
+    current.active = task;
+    current.history.push(cleanName);
+    await atomicWriteJson(taskPath(), current, 0o600);
+    return structuredClone(task);
+  }));
+  taskQueue = run.catch(() => {});
+  return run;
+}
+
+export async function getActiveTask() {
+  await ensureStateDir();
+  const current = normalizeTasks(await readJson(taskPath(), { version: 1, active: null, history: [] }));
+  return current.active;
+}
+
+export async function stopTask() {
+  const run = taskQueue.then(() => withTaskLock(async () => {
+    const current = normalizeTasks(await readJson(taskPath(), { version: 1, active: null, history: [] }));
+    const stopped = current.active;
+    current.active = null;
+    await atomicWriteJson(taskPath(), current, 0o600);
+    return stopped;
+  }));
+  taskQueue = run.catch(() => {});
+  return run;
+}
+
+export async function commitTaskToolLoop(config = {}) {
+  const run = taskQueue.then(() => withTaskLock(async () => {
+    const current = normalizeTasks(await readJson(taskPath(), { version: 1, active: null, history: [] }));
+    if (!current.active) return null;
+    current.active.toolLoops += 1;
+    await atomicWriteJson(taskPath(), current, 0o600);
+    return { toolLoops: current.active.toolLoops };
+  }));
+  taskQueue = run.catch(() => {});
+  return run;
+}
+
+export function reserveTaskRequest({ promptChars = 0 } = {}) {
+  const run = taskQueue.then(() => withTaskLock(async () => {
+    const current = normalizeTasks(await readJson(taskPath(), { version: 1, active: null, history: [] }));
+    if (!current.active) return { skipped: true, warned: false };
+    const task = current.active;
+    const { maxRequestsPerTask, maxPromptCharsPerTask, warnAtPromptCharsPerTask } = task.limits || taskLimits();
+    if (task.requestCount >= maxRequestsPerTask || task.promptChars + promptChars > maxPromptCharsPerTask) {
+      throw Object.assign(
+        new Error(`This local Hyperagent task budget is exhausted (${task.requestCount}/${maxRequestsPerTask} requests, ${task.promptChars + promptChars}/${maxPromptCharsPerTask} prompt chars). Start a new task or raise maxRequestsPerTask.`),
+        { status: 429, code: 'task_budget_exhausted' }
+      );
+    }
+    task.requestCount += 1;
+    task.promptChars += promptChars;
+    const warnedBefore = task.warnedAt || 0;
+    const warned = Boolean(warnAtPromptCharsPerTask) && !warnedBefore && task.promptChars >= warnAtPromptCharsPerTask;
+    if (warned) task.warnedAt = new Date().toISOString();
+    await atomicWriteJson(taskPath(), current, 0o600);
+    return {
+      skipped: false,
+      warned,
+      name: task.name,
+      requestCount: task.requestCount,
+      requestLimit: maxRequestsPerTask,
+      promptChars: task.promptChars,
+      promptCharLimit: maxPromptCharsPerTask,
+      toolLoops: task.toolLoops
+    };
+  }));
+  taskQueue = run.catch(() => {});
+  return run;
+}
+
+let responseCacheQueue = Promise.resolve();
+
+function withResponseCacheLock(callback) {
+  return withFileLock(responseCacheLockPath(), 'response_cache', callback);
+}
+
+function normalizeResponseCache(current) {
+  return {
+    version: 1,
+    entries: current?.entries && typeof current.entries === 'object' && !Array.isArray(current.entries)
+      ? current.entries
+      : {}
+  };
+}
+
+function responseCacheOptions(config = {}) {
+  return {
+    ttlMs: Math.max(1000, Number(config.responseCacheTtlMs) || DEFAULT_CONFIG.responseCacheTtlMs),
+    maxEntries: Math.max(1, Math.min(10_000, Number(config.responseCacheMaxEntries) || DEFAULT_CONFIG.responseCacheMaxEntries))
+  };
+}
+
+function pruneResponseCache(state, { ttlMs, now }) {
+  for (const [key, entry] of Object.entries(state.entries)) {
+    const at = Number(entry?.completedAt) || 0;
+    if (!at || now - at > ttlMs) delete state.entries[key];
+  }
+}
+
+export function lookupResponseCache(fingerprint, config = {}) {
+  const run = responseCacheQueue.then(() => withResponseCacheLock(async () => {
+    const { ttlMs, now } = { ...responseCacheOptions(config), now: Date.now() };
+    const state = normalizeResponseCache(await readJson(responseCachePath(), { version: 1, entries: {} }));
+    pruneResponseCache(state, { ttlMs, now });
+    const entry = state.entries[fingerprint];
+    await atomicWriteJson(responseCachePath(), state, 0o600);
+    return entry ? structuredClone(entry) : null;
+  }));
+  responseCacheQueue = run.catch(() => null);
+  return run;
+}
+
+export function storeResponseCache(fingerprint, result, config = {}, { completedAt = Date.now() } = {}) {
+  const run = responseCacheQueue.then(() => withResponseCacheLock(async () => {
+    const options = responseCacheOptions(config);
+    const state = normalizeResponseCache(await readJson(responseCachePath(), { version: 1, entries: {} }));
+    pruneResponseCache(state, { ttlMs: options.ttlMs, now: Date.now() });
+    state.entries[fingerprint] = { result: structuredClone(result), completedAt };
+    const entries = Object.entries(state.entries).sort((a, b) => (Number(a[1]?.completedAt) || 0) - (Number(b[1]?.completedAt) || 0));
+    while (entries.length > options.maxEntries) {
+      const [oldest] = entries.shift();
+      delete state.entries[oldest];
+    }
+    await atomicWriteJson(responseCachePath(), state, 0o600);
+    return Object.keys(state.entries).length;
+  }));
+  responseCacheQueue = run.catch(() => {});  return run;
 }
